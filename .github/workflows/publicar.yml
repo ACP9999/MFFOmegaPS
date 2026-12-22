@@ -1,0 +1,468 @@
+name: Firmar y publicar MFFOmega
+
+# Se activa al publicar una release cuya etiqueta empiece por "subir-".
+# Con "Run workflow" y la casilla vacia, solo comprueba que las claves esten bien.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      buzon:
+        description: 'Etiqueta subir-... para reintentar (vacio = solo comprobar claves)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-mffomega
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'subir-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Preparar
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: 'cryptography>=43,<51'
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Firmar y publicar
+        shell: python {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUZON: ${{ github.event.release.tag_name || inputs.buzon }}
+          MFF_P12_BASE64: ${{ secrets.MFF_P12_BASE64 }}
+          MFF_P12_PASSWORD: ${{ secrets.MFF_P12_PASSWORD }}
+          MFF_PATCH_KEY: ${{ secrets.MFF_PATCH_KEY }}
+          MFF_PATCH_PASSWORD: ${{ secrets.MFF_PATCH_PASSWORD }}
+        run: |
+          import base64, hashlib, json, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key, pkcs12
+
+          # Huellas publicas de las dos claves de MFFOmega. Si una clave no coincide, no se publica nada.
+          CERT_APK = "0f1a50d1791ae92b29df0f7db76eb9f14ac333dea14835b066a983607dca6f09"
+          CLAVE_PARCHES = "ada9652fb98b7fa1d6c4b31e4cb6579834dd7bd04279b649d0978e972579ba28"
+          PAQUETE = "com.mff.ultimate"
+          VERSION_CODE_MINIMO = 281335  # el de la 0.25.1, primera publicada con este canal
+          PARTES = {"server": "mff_server.zip", "cdn_overlay": "cdn_overlay.zip", "server_info": "server_info.txt"}
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          WEB = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + REPO + "/releases"
+          BUZON = os.environ.get("BUZON", "").strip()
+          TMP = Path(os.environ.get("RUNNER_TEMP", ".")) / "mff"
+
+
+          class Error(Exception):
+              pass
+
+
+          def nota(texto):
+              print(texto, flush=True)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write("- " + texto + "\n")
+
+
+          def gh(*args):
+              r = subprocess.run(["gh", *args, "-R", REPO], capture_output=True, text=True)
+              if r.returncode:
+                  raise Error("GitHub rechazó «gh " + " ".join(args[:3]) + "»: " + r.stderr.strip()[-300:])
+              return r.stdout
+
+
+          def existe(tag):
+              return subprocess.run(["gh", "release", "view", tag, "-R", REPO], capture_output=True).returncode == 0
+
+
+          def abrir(ruta):
+              q = urllib.request.Request(WEB + "/" + ruta, headers={"Cache-Control": "no-cache"})
+              return urllib.request.urlopen(q, timeout=60)
+
+
+          def bajar(ruta):
+              try:
+                  with abrir(ruta) as r:
+                      return r.read()
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+
+          def sha(ruta):
+              with open(ruta, "rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+          def props(datos):
+              d = {}
+              for linea in datos.decode("utf-8").splitlines():
+                  if linea.strip() and linea[0] not in "#!":
+                      k, _, v = linea.partition("=")
+                      d[k.strip()] = v.strip()
+              return d
+
+
+          def der(publica):
+              return publica.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+
+
+          # ---------- claves ----------
+          def secreto(nombre):
+              v = os.environ.get(nombre, "")
+              if not v.strip():
+                  raise Error(f"Falta el secreto {nombre} (Settings > Secrets and variables > Actions).")
+              return v
+
+
+          def clave_apk():
+              try:
+                  datos = base64.b64decode("".join(secreto("MFF_P12_BASE64").split()), validate=True)
+              except ValueError:
+                  raise Error("MFF_P12_BASE64 está incompleto o mal copiado.")
+              try:
+                  k, c, _ = pkcs12.load_key_and_certificates(datos, secreto("MFF_P12_PASSWORD").strip("\r\n").encode())
+              except ValueError:
+                  raise Error("No se pudo abrir el .p12: revisa MFF_P12_PASSWORD y MFF_P12_BASE64.")
+              if hashlib.sha256(c.public_bytes(Encoding.DER)).hexdigest() != CERT_APK:
+                  raise Error("Ese .p12 no es el que firma MFFOmega: Android rechazaría la actualización.")
+              return k, c
+
+
+          def clave_parches():
+              pem = secreto("MFF_PATCH_KEY")
+              m = re.search(r"-----BEGIN ([A-Z ]+)-----(.*?)-----END \1-----", pem, re.S)
+              if not m:
+                  raise Error("MFF_PATCH_KEY debe llevar el .pem completo, con las líneas BEGIN y END.")
+              cuerpo = "".join(m[2].split())
+              pem = f"-----BEGIN {m[1]}-----\n" + "\n".join(cuerpo[i:i + 64] for i in range(0, len(cuerpo), 64)) + f"\n-----END {m[1]}-----\n"
+              try:
+                  k = load_pem_private_key(pem.encode(), secreto("MFF_PATCH_PASSWORD").strip("\r\n").encode())
+              except (ValueError, TypeError):
+                  raise Error("No se pudo abrir la clave de parches: revisa MFF_PATCH_PASSWORD y MFF_PATCH_KEY.")
+              if hashlib.sha256(der(k.public_key())).hexdigest() != CLAVE_PARCHES:
+                  raise Error("Esa clave de parches no es la que lleva la app: rechazaría la actualización.")
+              return k
+
+
+          def firmar_manifiesto(k, campos):
+              datos = ("\n".join(f"{a}={b}" for a, b in campos) + "\n").encode()
+              return datos, k.sign(datos, padding.PKCS1v15(), hashes.SHA256())
+
+
+          def firma_valida(k, datos, firma):
+              try:
+                  k.public_key().verify(firma, datos, padding.PKCS1v15(), hashes.SHA256())
+                  return True
+              except Exception:
+                  return False
+
+
+          # ---------- APK ----------
+          def manifiesto(datos):
+              """Paquete y versionCode del AndroidManifest binario."""
+              p, textos = 8, []
+              while p < len(datos):
+                  tipo, cab, tam = struct.unpack_from("<HHI", datos, p)
+                  if tipo == 1:
+                      n, _, flags, ini = struct.unpack_from("<IIII", datos, p + 8)
+                      for i in range(n):
+                          q = p + ini + struct.unpack_from("<I", datos, p + cab + 4 * i)[0]
+                          if flags & 256:
+                              q += 2 if datos[q] & 128 else 1
+                              largo = datos[q]
+                              q += 1
+                              if largo & 128:
+                                  largo = (largo & 127) << 8 | datos[q]
+                                  q += 1
+                              textos.append(datos[q:q + largo].decode("utf-8", "replace"))
+                          else:
+                              largo, = struct.unpack_from("<H", datos, q)
+                              textos.append(datos[q + 2:q + 2 + 2 * largo].decode("utf-16le", "replace"))
+                  elif tipo == 0x102 and textos[struct.unpack_from("<I", datos, p + 20)[0]] == "manifest":
+                      ini, paso, n = struct.unpack_from("<HHH", datos, p + 24)
+                      r = {}
+                      for i in range(n):
+                          _, nombre, crudo, _, _, clase, valor = struct.unpack_from("<IIIHBBI", datos, p + 16 + ini + i * paso)
+                          r[textos[nombre]] = textos[valor] if clase == 3 else valor
+                      return r["package"], r["versionCode"]
+                  p += tam
+              raise Error("No se pudo leer el AndroidManifest de la APK.")
+
+
+          def desalineados(apk):
+              malos = []
+              with zipfile.ZipFile(apk) as z, open(apk, "rb") as f:
+                  for i in z.infolist():
+                      if i.compress_type == 0 and i.file_size:
+                          f.seek(i.header_offset + 26)
+                          a, b = struct.unpack("<HH", f.read(4))
+                          if (i.header_offset + 30 + a + b) % (4096 if i.filename.endswith(".so") else 4):
+                              malos.append(i.filename)
+              return malos
+
+
+          LP = lambda b: struct.pack("<I", len(b)) + b
+
+
+          def secciones(f):
+              f.seek(-22, 2)
+              fin = f.read(22)
+              if fin[:4] != b"PK\5\6" or fin[20:] != b"\0\0":
+                  raise Error("La APK está incompleta (subida cortada) o tiene un formato inesperado.")
+              largo, inicio = struct.unpack("<II", fin[12:20])
+              f.seek(inicio - 24)
+              cola = f.read(24)
+              contenido, bloque = inicio, b""
+              if cola[8:] == b"APK Sig Block 42":
+                  contenido = inicio - struct.unpack("<Q", cola[:8])[0] - 8
+                  f.seek(contenido)
+                  bloque = f.read(inicio - contenido)
+              return contenido, bloque, inicio, largo, fin
+
+
+          def resumen(f, contenido, inicio, largo, fin):
+              partes = []
+              for o, l in ((0, contenido), (inicio, largo)):
+                  f.seek(o)
+                  while l > 0:
+                      c = f.read(min(1 << 20, l))
+                      l -= len(c)
+                      partes.append(hashlib.sha256(b"\xa5" + LP(c)).digest())
+              partes.append(hashlib.sha256(b"\xa5" + LP(fin[:16] + struct.pack("<I", contenido) + fin[20:])).digest())
+              return hashlib.sha256(b"\x5a" + struct.pack("<I", len(partes)) + b"".join(partes)).digest()
+
+
+          def firmar_apk(origen, destino, k, c):
+              """APK Signature Scheme v2 (RSA PKCS#1 v1.5, SHA-256). Descarta la firma anterior si la hay."""
+              with open(origen, "rb") as f, open(destino, "wb") as o:
+                  contenido, _, inicio, largo, fin = secciones(f)
+                  alg = struct.pack("<I", 0x0103)
+                  firmado = LP(LP(alg + LP(resumen(f, contenido, inicio, largo, fin)))) + LP(LP(c.public_bytes(Encoding.DER))) + LP(b"")
+                  firma = k.sign(firmado, padding.PKCS1v15(), hashes.SHA256())
+                  v2 = LP(LP(LP(firmado) + LP(LP(alg + LP(firma))) + LP(der(k.public_key()))))
+                  pares = struct.pack("<QI", 4 + len(v2), 0x7109871A) + v2
+                  relleno = -(len(pares) + 32) % 4096
+                  if relleno:
+                      relleno += 4096 if relleno < 12 else 0
+                      pares += struct.pack("<QI", relleno - 8, 0x42726577) + b"\0" * (relleno - 12)
+                  t = struct.pack("<Q", len(pares) + 24)
+                  bloque = t + pares + t + b"APK Sig Block 42"
+                  f.seek(0)
+                  l = contenido
+                  while l > 0:
+                      b = f.read(min(1 << 22, l))
+                      o.write(b)
+                      l -= len(b)
+                  f.seek(inicio)
+                  o.write(bloque + f.read(largo) + fin[:16] + struct.pack("<I", contenido + len(bloque)) + fin[20:])
+
+
+          def comprobar_apk(apk):
+              """Verifica la firma con el apksigner oficial de Android."""
+              raiz = Path(os.environ.get("ANDROID_HOME", "/usr/local/lib/android/sdk")) / "build-tools"
+              herramientas = sorted(raiz.glob("*/apksigner"), key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.name)])
+              if not herramientas:
+                  raise Error("No se encontró apksigner en la máquina de GitHub.")
+              r = subprocess.run([herramientas[-1], "verify", "--print-certs", apk], capture_output=True, text=True)
+              if r.returncode or CERT_APK not in r.stdout.lower():
+                  raise Error("apksigner no aceptó la APK: " + (r.stderr or r.stdout).strip()[-400:])
+              nota("Firma de la APK comprobada con apksigner.")
+
+
+          def revisar_apk(apk, publica):
+              try:
+                  z = zipfile.ZipFile(apk)
+              except zipfile.BadZipFile:
+                  raise Error("La APK está incompleta (subida cortada) o no es una APK.")
+              with z:
+                  malo = z.testzip()
+                  if malo:
+                      raise Error("La APK está dañada en " + malo)
+                  paquete, codigo = manifiesto(z.read("AndroidManifest.xml"))
+                  if paquete != PAQUETE:
+                      raise Error(f"Esa APK es {paquete}, no {PAQUETE}.")
+                  c = props(z.read("assets/update_config.properties"))
+                  if base64.b64decode(c["public_key"]) != der(publica):
+                      raise Error("La APK lleva otra clave de parches: dejaría de recibir actualizaciones.")
+                  if c["releases_url"].rstrip("/").lower() != ("https://github.com/" + REPO + "/releases").lower():
+                      raise Error("La APK busca actualizaciones en otro repositorio: " + c["releases_url"])
+                  for parte, nombre in PARTES.items():
+                      if hashlib.sha256(z.read("assets/" + nombre)).hexdigest() != c["sha256." + parte]:
+                          raise Error(f"{nombre} no coincide con la suma que lleva la APK.")
+                  omega = ""
+                  with zipfile.ZipFile(z.open("assets/mff_server.zip")) as s:
+                      if "omega_version.py" in s.namelist():
+                          m = re.search(r"""^VERSION\s*=\s*["']([^"']+)""", s.read("omega_version.py").decode(), re.M)
+                          omega = m[1] if m else ""
+              c.update(omega=omega, version_code=codigo, build=int(c["build"]), apk_build=int(c["apk_build"]))
+              return c
+
+
+          # ---------- lo que ya esta publicado ----------
+          def publicado(k, ruta):
+              datos, firma = bajar(ruta), bajar(ruta + ".sig")
+              if not datos or not firma or not firma_valida(k, datos, firma):
+                  return None
+              return props(datos)
+
+
+          def ultimo_parche(k):
+              """El parche de servidor mas nuevo firmado con esta clave: (etiqueta, campos)."""
+              tags = [r["tagName"] for r in json.loads(gh("release", "list", "--limit", "1000", "--json", "tagName"))]
+              for tag in sorted((t for t in tags if re.fullmatch(r"omega-\d+", t)), key=lambda t: -int(t[6:])):
+                  campos = publicado(k, f"download/{tag}/update.properties")
+                  if campos:
+                      return tag, campos
+              return None, {}
+
+
+          def esperar(k, ruta, datos):
+              """Lee el canal como lo lee la app: descarga publica y firma valida."""
+              for _ in range(int(os.environ.get("INTENTOS", "12"))):
+                  d, f = bajar(ruta), bajar(ruta + ".sig")
+                  if d == datos and f and firma_valida(k, d, f):
+                      return
+                  time.sleep(5)
+              raise Error("Se subió, pero " + ruta + " todavía no se lee bien desde fuera. Repite la ejecución.")
+
+
+          def comprobar_descarga(ruta, suma):
+              h = hashlib.sha256()
+              with abrir(ruta) as r:
+                  while b := r.read(1 << 20):
+                      h.update(b)
+              if h.hexdigest() != suma:
+                  raise Error("La descarga pública de " + ruta + " no coincide con lo firmado.")
+
+
+          def guardar_canal(nombre, datos, firma):
+              a, b = TMP / nombre, TMP / (nombre + ".sig")
+              a.write_bytes(datos)
+              b.write_bytes(firma)
+              return str(a), str(b)
+
+
+          def publicar_apk(apk, ka, cert, kp, notas):
+              c = revisar_apk(apk, kp.public_key())
+              antes = publicado(kp, "download/apk-stable/apk.properties") or {}
+              tag_parche, parche = ultimo_parche(kp)
+              if c["apk_build"] <= int(antes.get("apk_build", 0)):
+                  raise Error(f"apk_build={c['apk_build']} ya está publicado (actual: {antes['apk_build']}). La APK nueva debe llevar uno mayor.")
+              if c["version_code"] <= int(antes.get("version_code", VERSION_CODE_MINIMO)):
+                  raise Error(f"versionCode={c['version_code']} no es mayor que el publicado: Android no la instalaría encima.")
+              if parche.get("apk_compat") == c["apk_compat"] and c["build"] < int(parche["build"]):
+                  raise Error(f"La APK trae el servidor {c['build']}, anterior al parche {parche['build']} ya publicado.")
+              if desalineados(apk):
+                  herramienta = shutil.which("zipalign") or next(iter(sorted(Path(os.environ.get("ANDROID_HOME", "/usr/local/lib/android/sdk")).glob("build-tools/*/zipalign"), reverse=True)), None)
+                  nuevo = apk.with_name("alineada.apk")
+                  if not herramienta or subprocess.run([herramienta, "-p", "-f", "4", apk, nuevo]).returncode or desalineados(nuevo):
+                      raise Error("La APK no está alineada y no se pudo corregir.")
+                  apk = nuevo
+              version = c["omega"] or BUZON[len("subir-"):]
+              limpia = re.sub(r"[^0-9A-Za-z.-]", "", version).strip(".") or str(c["apk_build"])
+              tag, final = f"omega-{c['build']}-a{c['apk_build']}", TMP / f"MFFOmega_{limpia}.apk"
+              firmar_apk(apk, final, ka, cert)
+              comprobar_apk(final)
+              ruta, suma = f"download/{tag}/{final.name}", sha(final)
+              if existe(tag):
+                  gh("release", "upload", tag, str(final), "--clobber")
+              else:
+                  gh("release", "create", tag, str(final), "--latest=false", "--title", f"MFFΩ {version}", "--notes", notas or f"MFFΩ {version}")
+              comprobar_descarga(ruta, suma)
+              datos, firma = firmar_manifiesto(kp, [("format", 1), ("apk_build", c["apk_build"]), ("path", ruta), ("sha256", suma), ("size", final.stat().st_size), ("version_code", c["version_code"])])
+              archivos = guardar_canal("apk.properties", datos, firma)
+              if existe("apk-stable"):
+                  gh("release", "upload", "apk-stable", *archivos, "--clobber")
+              else:
+                  gh("release", "create", "apk-stable", *archivos, "--prerelease", "--latest=false", "--title", "APK channel", "--notes", "Update channel. Do not delete.")
+              esperar(kp, "download/apk-stable/apk.properties", datos)
+              if tag_parche:
+                  gh("release", "edit", tag_parche, "--latest")
+              nota(f"Publicada MFFΩ {version} (apk_build {c['apk_build']}). La app la ofrecerá en el próximo inicio.")
+
+
+          def publicar_parche(carpeta, kp, notas):
+              actual = publicado(kp, "download/apk-stable/apk.properties")
+              if not actual:
+                  raise Error("Primero debe haber una APK publicada con esta clave.")
+              base = TMP / "actual.apk"
+              with abrir(actual["path"]) as r, open(base, "wb") as f:
+                  shutil.copyfileobj(r, f)
+              if sha(base) != actual["sha256"]:
+                  raise Error("La APK publicada no coincide con su manifiesto.")
+              c = revisar_apk(base, kp.public_key())
+              with zipfile.ZipFile(base) as z:
+                  for nombre in PARTES.values():
+                      if not (carpeta / nombre).exists():
+                          (carpeta / nombre).write_bytes(z.read("assets/" + nombre))
+                  with zipfile.ZipFile(z.open("assets/mff_server.zip")) as s:
+                      raiz = {n for n in s.namelist() if "/" not in n and n.endswith((".py", ".pyc"))}
+              for nombre in ("mff_server.zip", "cdn_overlay.zip"):
+                  try:
+                      with zipfile.ZipFile(carpeta / nombre) as s:
+                          malo, dentro = s.testzip(), set(s.namelist())
+                  except zipfile.BadZipFile:
+                      malo, dentro = nombre, set()
+                  if malo:
+                      raise Error(nombre + " está dañado o incompleto.")
+                  if nombre == "mff_server.zip" and not {"server.py", "android_boot.py"} & raiz <= dentro:
+                      raise Error("mff_server.zip debe tener los archivos en la raíz, sin una carpeta contenedora.")
+              if all(sha(carpeta / n) == c["sha256." + p] for p, n in PARTES.items()):
+                  raise Error("El parche es idéntico a lo que ya trae la APK publicada.")
+              parche = ultimo_parche(kp)[1]
+              build = max(c["build"], int(parche.get("build", 0))) + 1
+              while existe(f"omega-{build}"):
+                  build += 1
+              tag = f"omega-{build}"
+              campos = [("format", 1), ("build", build), ("apk_compat", c["apk_compat"]), ("components", ",".join(PARTES))]
+              for p, n in PARTES.items():
+                  campos += [(p + ".path", f"download/{tag}/{n}"), (p + ".size", (carpeta / n).stat().st_size), (p + ".sha256", sha(carpeta / n))]
+              datos, firma = firmar_manifiesto(kp, campos)
+              gh("release", "create", tag, *[str(carpeta / n) for n in PARTES.values()], *guardar_canal("update.properties", datos, firma),
+                 "--latest", "--title", f"MFFΩ server build {build}", "--notes", notas or f"Server patch, build {build}")
+              for p, n in PARTES.items():
+                  comprobar_descarga(f"download/{tag}/{n}", sha(carpeta / n))
+              esperar(kp, "latest/download/update.properties", datos)
+              nota(f"Publicado el parche de servidor {build} para {c['apk_compat']}. La siguiente APK debe llevar build={build} o mayor.")
+
+
+          def main():
+              ka, cert = clave_apk()
+              kp = clave_parches()
+              nota("Las dos claves abren y son las de MFFΩ.")
+              if not BUZON:
+                  nota("Solo comprobación: no se publicó nada.")
+                  return
+              if not BUZON.startswith("subir-"):
+                  raise Error("La etiqueta debe empezar por subir-")
+              carpeta = TMP / "buzon"
+              shutil.rmtree(TMP, ignore_errors=True)
+              carpeta.mkdir(parents=True)
+              gh("release", "edit", BUZON, "--prerelease")
+              gh("release", "download", BUZON, "-D", str(carpeta))
+              notas = json.loads(gh("release", "view", BUZON, "--json", "body"))["body"].strip()
+              apks = sorted(carpeta.glob("*.apk"))
+              parche = [n for n in PARTES.values() if (carpeta / n).exists()]
+              if len(apks) == 1 and not parche:
+                  publicar_apk(apks[0], ka, cert, kp, notas)
+              elif parche and not apks:
+                  publicar_parche(carpeta, kp, notas)
+              else:
+                  raise Error("Adjunta una sola APK, o bien mff_server.zip / cdn_overlay.zip / server_info.txt con esos nombres exactos.")
+              gh("release", "delete", BUZON, "--yes", "--cleanup-tag")
+
+
+          try:
+              main()
+          except Error as e:
+              nota("❌ " + str(e))
+              print("::error::" + str(e))
+              sys.exit(1)

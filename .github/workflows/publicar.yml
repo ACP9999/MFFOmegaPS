@@ -325,8 +325,8 @@ jobs:
 
 
           def esperar(k, ruta, datos):
-              """Lee el canal como lo lee la app: descarga publica y firma valida."""
-              for _ in range(int(os.environ.get("INTENTOS", "12"))):
+              """Lee el canal como lo lee la app: descarga publica y firma valida. GitHub puede tardar minutos en refrescarla."""
+              for _ in range(int(os.environ.get("INTENTOS", "120"))):
                   d, f = bajar(ruta), bajar(ruta + ".sig")
                   if d == datos and f and firma_valida(k, d, f):
                       return
@@ -354,6 +354,12 @@ jobs:
               c = revisar_apk(apk, kp.public_key())
               antes = publicado(kp, "download/apk-stable/apk.properties") or {}
               tag_parche, parche = ultimo_parche(kp)
+              if c["apk_build"] == int(antes.get("apk_build", 0)):
+                  firmar_apk(apk, TMP / "repetida.apk", ka, cert)
+                  if sha(TMP / "repetida.apk") == antes["sha256"]:  # una ejecucion anterior la publico y se corto despues
+                      comprobar_descarga(antes["path"], antes["sha256"])
+                      nota("Esa misma versión ya estaba publicada y se descarga bien. No hubo que cambiar nada.")
+                      return
               if c["apk_build"] <= int(antes.get("apk_build", 0)):
                   raise Error(f"apk_build={c['apk_build']} ya está publicado (actual: {antes['apk_build']}). La APK nueva debe llevar uno mayor.")
               if c["version_code"] <= int(antes.get("version_code", VERSION_CODE_MINIMO)):

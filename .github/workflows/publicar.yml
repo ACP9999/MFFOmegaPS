@@ -434,6 +434,28 @@ jobs:
               nota(f"Publicado el parche de servidor {build} para {c['apk_compat']}. La siguiente APK debe llevar build={build} o mayor.")
 
 
+          def sacar_apks(carpeta):
+              """Desde un telefono a veces solo se puede subir un .zip: con la APK dentro, o la APK con otro nombre."""
+              for z in sorted(carpeta.glob("*.zip")):
+                  if z.name in PARTES.values():
+                      continue
+                  try:
+                      with zipfile.ZipFile(z) as f:
+                          nombres = f.namelist()
+                          dentro = [n for n in nombres if n.lower().endswith(".apk") and not n.startswith("__MACOSX/")]
+                          if "AndroidManifest.xml" not in nombres:
+                              if len(dentro) != 1:
+                                  raise Error(z.name + " debe contener una sola APK.")
+                              with f.open(dentro[0]) as a, open(carpeta / (z.stem + ".apk"), "xb") as b:
+                                  shutil.copyfileobj(a, b, 1 << 20)
+                  except (zipfile.BadZipFile, EOFError):
+                      raise Error(z.name + " está incompleto (subida cortada) o dañado.")
+                  if "AndroidManifest.xml" in nombres:
+                      z.rename(z.with_suffix(".apk"))
+                  else:
+                      z.unlink()
+
+
           def main():
               ka, cert = clave_apk()
               kp = clave_parches()
@@ -449,6 +471,7 @@ jobs:
               gh("release", "edit", BUZON, "--prerelease")
               gh("release", "download", BUZON, "-D", str(carpeta))
               notas = json.loads(gh("release", "view", BUZON, "--json", "body"))["body"].strip()
+              sacar_apks(carpeta)
               apks = sorted(carpeta.glob("*.apk"))
               parche = [n for n in PARTES.values() if (carpeta / n).exists()]
               if len(apks) == 1 and not parche:
@@ -456,7 +479,7 @@ jobs:
               elif parche and not apks:
                   publicar_parche(carpeta, kp, notas)
               else:
-                  raise Error("Adjunta una sola APK, o bien mff_server.zip / cdn_overlay.zip / server_info.txt con esos nombres exactos.")
+                  raise Error("Adjunta una sola APK (sola o en un .zip), o bien mff_server.zip / cdn_overlay.zip / server_info.txt con esos nombres exactos.")
               gh("release", "delete", BUZON, "--yes", "--cleanup-tag")
 
 

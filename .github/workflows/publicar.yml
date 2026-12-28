@@ -1,10 +1,15 @@
 name: Firmar y publicar MFFOmega
 
 # Se activa al publicar una release cuya etiqueta empiece por "subir-".
+# Tambien al fusionar un pull request que cambie parche.json (lo prepara preparar_parche.py).
 # Con "Run workflow" y la casilla vacia, solo comprueba que las claves esten bien.
 on:
   release:
     types: [published]
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths: [parche.json]
   workflow_dispatch:
     inputs:
       buzon:
@@ -21,7 +26,10 @@ concurrency:
 
 jobs:
   publicar:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'subir-')
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || startsWith(github.event.release.tag_name, 'subir-')
+      || (github.event_name == 'pull_request' && github.event.pull_request.merged)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,6 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUZON: ${{ github.event.release.tag_name || inputs.buzon }}
+          FUSION: ${{ github.event.pull_request.merge_commit_sha }}
           MFF_P12_BASE64: ${{ secrets.MFF_P12_BASE64 }}
           MFF_P12_PASSWORD: ${{ secrets.MFF_P12_PASSWORD }}
           MFF_PATCH_KEY: ${{ secrets.MFF_PATCH_KEY }}
@@ -56,6 +65,7 @@ jobs:
           REPO = os.environ["GITHUB_REPOSITORY"]
           WEB = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + REPO + "/releases"
           BUZON = os.environ.get("BUZON", "").strip()
+          FUSION = os.environ.get("FUSION", "").strip()
           TMP = Path(os.environ.get("RUNNER_TEMP", ".")) / "mff"
 
 
@@ -415,7 +425,76 @@ jobs:
                       nota(f"{nombre}: se usa el de la APK publicada.")
 
 
-          def publicar_parche(carpeta, kp, notas):
+          # ---------- parche preparado en un pull request ----------
+          def api(*args):
+              r = subprocess.run(["gh", "api", *args], capture_output=True)
+              if r.returncode:
+                  raise Error("GitHub rechazó «gh api " + args[-1] + "»: " + r.stderr.decode("utf-8", "replace").strip()[-300:])
+              return r.stdout
+
+
+          def version_de(datos):
+              m = re.search(r"""^VERSION\s*=\s*["'](\d+(?:\.\d+)+)["']""", datos.decode("utf-8"), re.M)
+              if not m:
+                  raise Error("omega_version.py no lleva una versión legible.")
+              return m[1]
+
+
+          def resumen_contenido(z):
+              """Una suma para todos los archivos de un zip, sin depender de cómo esté comprimido."""
+              return hashlib.sha256("".join(f"{hashlib.sha256(z.read(n)).hexdigest()}  {n}\n" for n in sorted(z.namelist())).encode()).hexdigest()
+
+
+          def leer_cambios():
+              """parche.json de la fusión: qué versión es, sobre qué parche se hizo y en qué commit están los archivos."""
+              c = json.loads(api("-H", "Accept: application/vnd.github.raw+json", f"repos/{REPO}/contents/parche.json?ref={FUSION}"))
+              for campo, forma in (("version", r"\d+(\.\d+)+"), ("archivos", r"[0-9a-f]{40}"), ("base", r"[0-9a-f]{64}"), ("contenido", r"[0-9a-f]{64}")):
+                  if not re.fullmatch(forma, str(c.get(campo, ""))):
+                      raise Error(f"parche.json: el campo «{campo}» no es válido.")
+              return c
+
+
+          def aplicar_cambios(servidor, c):
+              """Pone los archivos nuevos sobre el servidor vigente. Devuelve False si ese parche ya estaba publicado."""
+              with zipfile.ZipFile(servidor) as viejo:
+                  if resumen_contenido(viejo) == c["contenido"]:
+                      return False
+                  if sha(servidor) != c["base"]:
+                      raise Error("Se publicó otro parche después de preparar este. Hay que prepararlo de nuevo sobre el último.")
+                  antes = version_de(viejo.read("omega_version.py"))
+                  if [int(x) for x in c["version"].split(".")] <= [int(x) for x in antes.split(".")]:
+                      raise Error(f"La versión {c['version']} no es mayor que la publicada ({antes}).")
+                  bajado, nuevo = TMP / "archivos.zip", TMP / "servidor.zip"
+                  bajado.write_bytes(api(f"repos/{REPO}/zipball/{c['archivos']}"))
+                  with zipfile.ZipFile(bajado) as f, zipfile.ZipFile(nuevo, "w") as s:
+                      cambios = {i.filename.partition("/")[2]: i for i in f.infolist() if not i.is_dir()}
+                      quitar, modo = set(c.get("quitar", [])), {i.filename: i.compress_type for i in viejo.infolist()}
+                      for n in sorted((modo.keys() - quitar) | cambios.keys()):
+                          i = zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0))
+                          i.external_attr = 0o644 << 16
+                          i.compress_type = modo.get(n, zipfile.ZIP_STORED if n.endswith(".zip") else zipfile.ZIP_DEFLATED)
+                          s.writestr(i, f.read(cambios[n]) if n in cambios else viejo.read(n), compresslevel=9)
+              with zipfile.ZipFile(nuevo) as z:
+                  if resumen_contenido(z) != c["contenido"]:
+                      raise Error("El parche armado no coincide con el que se preparó y probó.")
+                  if version_de(z.read("omega_version.py")) != c["version"]:
+                      raise Error("La versión de parche.json no es la que lleva el servidor.")
+              os.replace(nuevo, servidor)
+              nota(f"Parche {c['version']} armado: {len(cambios)} archivos nuevos o cambiados y {len(quitar)} quitados.")
+              return True
+
+
+          def borrar_rama(c):
+              """Los archivos ya están en la release; la rama temporal sobra. Si no se puede borrar, no pasa nada."""
+              rama = f"repos/{REPO}/git/refs/heads/archivos-{c['version']}"
+              try:
+                  if json.loads(api(rama.replace("/refs/", "/ref/")))["object"]["sha"] == c["archivos"]:
+                      api("-X", "DELETE", rama)
+              except Error as e:
+                  print(e)
+
+
+          def publicar_parche(carpeta, kp, notas, cambios=None):
               actual = publicado(kp, "download/apk-stable/apk.properties")
               if not actual:
                   raise Error("Primero debe haber una APK publicada con esta clave.")
@@ -427,6 +506,9 @@ jobs:
               c = revisar_apk(base, kp.public_key())
               parche = ultimo_parche(kp)[1]
               completar_partes(carpeta, base, c, parche)
+              if cambios and not aplicar_cambios(carpeta / PARTES["server"], cambios):
+                  nota(f"El parche {cambios['version']} ya estaba publicado. No hubo que cambiar nada.")
+                  return
               with zipfile.ZipFile(base) as z:
                   with zipfile.ZipFile(z.open("assets/mff_server.zip")) as s:
                       raiz = {n for n in s.namelist() if "/" not in n and n.endswith((".py", ".pyc"))}
@@ -484,6 +566,14 @@ jobs:
               ka, cert = clave_apk()
               kp = clave_parches()
               nota("Las dos claves abren y son las de MFFΩ.")
+              if FUSION:
+                  carpeta = TMP / "buzon"
+                  shutil.rmtree(TMP, ignore_errors=True)
+                  carpeta.mkdir(parents=True)
+                  cambios = leer_cambios()
+                  publicar_parche(carpeta, kp, f"MFFΩ {cambios['version']}", cambios)
+                  borrar_rama(cambios)
+                  return
               if not BUZON:
                   nota("Solo comprobación: no se publicó nada.")
                   return

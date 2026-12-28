@@ -395,6 +395,26 @@ jobs:
               nota(f"Publicada MFFΩ {version} (apk_build {c['apk_build']}). La app la ofrecerá en el próximo inicio.")
 
 
+          def completar_partes(carpeta, base, c, parche):
+              """Lo que no se adjunta se toma del último parche, o de la APK si trae un servidor más nuevo.
+              Así cada parche puede llevar solo lo que cambia, sin perder los gráficos ya publicados."""
+              vigente = parche.get("apk_compat") == c["apk_compat"] and int(parche.get("build", 0)) >= c["build"]
+              for parte, nombre in PARTES.items():
+                  destino = carpeta / nombre
+                  if destino.exists():
+                      continue
+                  if vigente and parte + ".path" in parche:
+                      with abrir(parche[parte + ".path"]) as r, open(destino, "wb") as f:
+                          shutil.copyfileobj(r, f)
+                      if sha(destino) != parche[parte + ".sha256"]:
+                          raise Error(f"{nombre} del parche {parche['build']} no coincide con lo firmado.")
+                      nota(f"{nombre}: se conserva el del parche {parche['build']}.")
+                  else:
+                      with zipfile.ZipFile(base) as z:
+                          destino.write_bytes(z.read("assets/" + nombre))
+                      nota(f"{nombre}: se usa el de la APK publicada.")
+
+
           def publicar_parche(carpeta, kp, notas):
               actual = publicado(kp, "download/apk-stable/apk.properties")
               if not actual:
@@ -405,10 +425,9 @@ jobs:
               if sha(base) != actual["sha256"]:
                   raise Error("La APK publicada no coincide con su manifiesto.")
               c = revisar_apk(base, kp.public_key())
+              parche = ultimo_parche(kp)[1]
+              completar_partes(carpeta, base, c, parche)
               with zipfile.ZipFile(base) as z:
-                  for nombre in PARTES.values():
-                      if not (carpeta / nombre).exists():
-                          (carpeta / nombre).write_bytes(z.read("assets/" + nombre))
                   with zipfile.ZipFile(z.open("assets/mff_server.zip")) as s:
                       raiz = {n for n in s.namelist() if "/" not in n and n.endswith((".py", ".pyc"))}
               for nombre in ("mff_server.zip", "cdn_overlay.zip"):
@@ -423,7 +442,6 @@ jobs:
                       raise Error("mff_server.zip debe tener los archivos en la raíz, sin una carpeta contenedora.")
               if all(sha(carpeta / n) == c["sha256." + p] for p, n in PARTES.items()):
                   raise Error("El parche es idéntico a lo que ya trae la APK publicada.")
-              parche = ultimo_parche(kp)[1]
               build = max(c["build"], int(parche.get("build", 0))) + 1
               while existe(f"omega-{build}"):
                   build += 1
